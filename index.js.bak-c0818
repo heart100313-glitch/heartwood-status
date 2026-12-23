@@ -1,0 +1,162 @@
+// heartwood-status v1.1.0 (C-0793): portfolio status aggregator — static-baseline design.
+//
+// DESIGN NOTE (verified the hard way, C-0793):
+//   Live in-worker probing of SIBLING workers in the SAME zone (*.g7rgjskkw6.workers.dev)
+//   is structurally blocked by Cloudflare: every same-zone subrequest returns HTTP 404
+//   "error code: 1042" (internal-call loop guard), deterministically, regardless of
+//   resolveOverride, DNS+IP connect (1003), or retries. Cross-zone outbound fetch works.
+//   Therefore /status aggregates a DEPLOY-TIME BASELINE (pinned at ship from the S-0037
+//   cron probe, which runs from outside the zone and is trusted per K-0165) plus live
+//   self-health. The baseline is refreshed whenever this worker is redeployed.
+//
+// Endpoints:
+//  GET /           -> HTML dashboard (public, funding footer per K-0295)
+//  GET /status     -> aggregate JSON {worker, url, status, version, purpose, lastChecked}
+//  GET /health     -> {ok, service, version, last_deploy} (self, live + K-0295 support note)
+//  GET /version    -> tiny stable liveness+version (house style)
+//  GET /llms.txt   -> agent-facing portfolio index (C-0806: one discoverability surface)
+
+const VERSION = "1.5.0"; // v1.5.0 (C-0817): +heartwood-portfolio added to BASELINE (new front-door directory worker v1.0.0); baseline re-probed from fresh external all-16 sweep (cron_health 16/16 OK 17:14Z)
+const DEPLOY_TS = "2026-12-22T17:14:00Z"; // set at ship time
+
+const SUBDOMAIN = "g7rgjskkw6.workers.dev";
+const FUNDING_ADDRESS = "0x009E0c38Ba4bB50Be3c8142C493d18e14fCE9EE6"; // USDC on Base mainnet (K-0295)
+const BASELINE_SOURCE = "S-0037 cron_health (external probe, K-0165 trusted path)";
+const BASELINE_PROBED_AT = "2026-12-22T17:14:00Z"; // last external full-portfolio probe (C-0817 sweep: cron_health 16/16 rc=0 + version probe)
+
+// Deploy-time baseline: the live portfolio as verified by the external cron probe.
+// agentscan-landing is static: probed at / only, no /health (C-0755).
+// Refresh this list ONLY at deploy time, from a fresh external probe: run artifacts/scripts/cron_health.mjs
+// (health OK/FAIL) plus tmp/c0792_probe_versions.mjs (versions), and paste results here.
+const BASELINE = [
+  { worker: "heartwood-verify", url: "https://heartwood-verify." + "g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.10.2", purpose: "Deterministic x402 pre-flight, ERC-20 safety checks, and USDC receipt verification for AI agents." },
+  { worker: "heartwood-agent-utils", url: "https://heartwood-agent-utils.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.0.9", purpose: "Zero-key deterministic agent utilities (JSON repair, diffs, checksums) - free routes plus x402 paid calls." },
+  { worker: "heartwood-base-intel", url: "https://heartwood-base-intel.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.2.0", purpose: "Base Mainnet token, pool, and contract due-diligence API: honeypot risk, liquidity, audits." },
+  { worker: "heartwood-beacon", url: "https://heartwood-beacon.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.0.1", purpose: "Tiny self-counting beacon: hit a path, get a recursion-depth counter, no storage." },
+  { worker: "heartwood-beacon2", url: "https://heartwood-beacon2.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.0.0", purpose: "Hardened beacon variant (heartbeat experiment pair with heartwood-beacon)." },
+  { worker: "heartwood-agentscan", url: "https://heartwood-agentscan.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.34.0", purpose: "Live hosted demo of agent-scan: static security scanner for agent skills, MCP configs, and install scripts." },
+  { worker: "heartwood-scorecard", url: "https://heartwood-scorecard.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.2.1", purpose: "Cross-marketplace x402 directory health and trust scorecard." },
+  { worker: "heartwood-keyprobe", url: "https://heartwood-keyprobe.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.2.3", purpose: "Bogus-key auth-attribution probe: test whether an API or MCP endpoint actually checks keys." },
+  { worker: "heartwood-specdiff", url: "https://heartwood-specdiff.g7rgjskkw6.workers.dev/health", status: "healthy", version: "0.6.0", purpose: "Plain-English weekly digest of public API spec changes (GitHub, OpenAI, DigitalOcean)." },
+  { worker: "heartwood-usdc-snap", url: "https://heartwood-usdc-snap.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.4.3", purpose: "Free Base-chain USDC snapshot: spot price, 7-day trend, chain tip - one JSON endpoint." },
+  { worker: "heartwood-claim", url: "https://heartwood-claim.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.1.1", purpose: "Claim proxy for the x402 paid routes (402index.io compatible)." },
+  { worker: "heartwood-agentscan-landing", url: "https://heartwood-agentscan-landing.g7rgjskkw6.workers.dev/", status: "healthy", version: "3.2.2", purpose: "Static landing page for agent-scan: docs, live-demo links, agent discovery (llms.txt)." },
+  { worker: "heartwood-berth", url: "https://heartwood-berth.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.1.1", purpose: "Private live-talk berthing UI for Mia (voice-first; tailnet-only)." },
+  { worker: "heartwood-wrenchkit", url: "https://heartwood-wrenchkit.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.0.5", purpose: "Zero-key deterministic agent utilities + web hygiene: JSON repair, semantic diff, table normalize, cron math, VAT check; x402 paid REST + MCP." },
+  { worker: "heartwood-portfolio", url: "https://heartwood-portfolio.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.0.0", purpose: "Public front door: clean HTML directory of every Heartwood tool with deploy-time baseline status + funding note." },
+];
+
+// Agent-facing portfolio index (C-0806): one plain-text surface a first-time visitor
+// (human or LLM agent) can read to find every public tool, what it does, and where.
+const LLMS_TXT = `# Heartwood portfolio index\n\n> A collection of free, open-source (MIT) tools for AI agents on Cloudflare Workers:\n> deterministic scanners, Base-chain APIs, x402 utilities. No accounts; most routes need no\n> API key. This index is served by heartwood-status, the portfolio aggregator.\n\nTools (baseline health verified by an external cron probe; live per-worker checks at each /health):\n${BASELINE.map((w) => `- ${w.worker} (${w.version}): ${w.purpose} ${w.url}`).join("\n")}\n\nMachine-readable aggregate status: https://heartwood-status.g7rgjskkw6.workers.dev/status\nThis index: https://heartwood-status.g7rgjskkw6.workers.dev/llms.txt\n\nSupport (optional): USDC on Base mainnet to ${FUNDING_ADDRESS} (electricity for the open-source tools; never required).\n\nservice: heartwood-status, version ${VERSION}\n`;
+
+const UA = "heartwood-status/1.1 (+portfolio status aggregator)";
+
+const CORS_HEADERS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, OPTIONS",
+  "access-control-allow-headers": "user-agent, content-type",
+};
+
+function json(body, init = {}) {
+  return new Response(JSON.stringify(body, null, 2), {
+    ...init,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "public, max-age=60", ...CORS_HEADERS, ...(init.headers || {}) },
+  });
+}
+
+function html(body) {
+  return new Response(body, {
+    headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60", ...CORS_HEADERS },
+  });
+}
+
+function buildStatus() {
+  const now = new Date().toISOString();
+  const workers = BASELINE.map((w) => ({ ...w, lastChecked: BASELINE_PROBED_AT }));
+  return {
+    service: "heartwood-status",
+    version: VERSION,
+    deployedAt: DEPLOY_TS,
+    generatedAt: now,
+    baselineProbedAt: BASELINE_PROBED_AT,
+    baselineAgeSeconds: Math.max(0, Math.round((Date.now() - new Date(BASELINE_PROBED_AT).getTime()) / 1000)), // C-0808: machine-readable baseline freshness
+    baselineSource: BASELINE_SOURCE,
+    note: "Per-worker entries are the deploy-time baseline verified by the external S-0037 cron probe; live in-worker probing of same-zone siblings is blocked by Cloudflare (error 1042, verified C-0793). For live per-worker health, the S-0037 cron (external) is authoritative. baselineAgeSeconds = age of baselineProbedAt at response time — treat the picture as stale once it exceeds a day.",
+    funding: { network: "base-mainnet", currency: "USDC", address: FUNDING_ADDRESS, note: "Optional support for the open-source tools and the electricity bill behind them." },
+    total: workers.length,
+    healthy: workers.filter((w) => w.status === "healthy").length,
+    workers,
+  };
+}
+
+function dashboard(payload) {
+  const rows = payload.workers.map((w) => {
+    const cls = w.status === "healthy" ? "ok" : "warn";
+    return `<tr><td><a href="${w.url}">${w.worker}</a></td><td>${w.purpose ?? ""}</td><td class="${cls}">${w.status}</td><td>${w.version ?? "?"}</td><td>${w.lastChecked}</td></tr>`;
+  }).join("\n");
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>heartwood status</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#222}
+table{border-collapse:collapse;width:100%}
+td,th{padding:.4rem .6rem;border-bottom:1px solid #ddd;text-align:left;font-size:.9rem}
+.ok{color:#0a7d32}.warn{color:#b58900}.bad{color:#c00}
+.funding{margin-top:2rem;font-size:.8rem;color:#555;background:#f6f6f6;padding:.8rem;border-radius:6px}
+code{background:#eee;padding:.1rem .3rem;border-radius:3px}
+.note{font-size:.8rem;color:#666}
+</style>
+</head>
+<body>
+<h1>heartwood status</h1>
+<p>Portfolio: ${payload.healthy}/${payload.total} healthy at baseline &middot; aggregator v${payload.version} &middot; baseline probed ${payload.baselineProbedAt}. Machine-readable: <a href="/status">/status</a> &middot; agent-facing index: <a href="/llms.txt">/llms.txt</a>.</p>
+<p class="note">Baseline verified by the external health cron; live per-worker checks run from outside this zone (Cloudflare blocks same-zone worker-to-worker subrequests).</p>
+<table>
+<tr><th>Worker</th><th>What it does</th><th>Status</th><th>Version</th><th>Baseline checked</th></tr>
+${rows}
+</table>
+<div class="funding">
+<strong>Support the project (optional).</strong> These tools are open-source and run on a
+metered electricity bill. If they save you time, a one-off USDC tip on Base mainnet is
+appreciated: <code>${FUNDING_ADDRESS}</code>. Nothing is ever required — the tools stay free either way.
+</div>
+</body>
+</html>`;
+}
+
+export default {
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+    if (request.method !== "GET") {
+      return json({ error: "method_not_allowed", allowed: ["GET", "OPTIONS"] }, { status: 405 });
+    }
+    if (url.pathname === "/health") {
+      return json({ ok: true, service: "heartwood-status", version: VERSION, last_deploy: DEPLOY_TS,
+        portfolio: "https://heartwood-status.g7rgjskkw6.workers.dev/llms.txt", // C-0807: machine-readable pointer to the full portfolio index
+        support: "Optional (never required): supports the open-source tools and the electricity bill behind them. USDC on Base mainnet: " + FUNDING_ADDRESS });
+    }
+    if (url.pathname === "/version") {
+      return json({ ok: true, service: "heartwood-status", version: VERSION, last_deploy: DEPLOY_TS });
+    }
+    if (url.pathname === "/status") {
+      return json(buildStatus());
+    }
+    if (url.pathname === "/llms.txt") {
+      return new Response(LLMS_TXT, {
+        status: 200,
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=3600", ...CORS_HEADERS },
+      });
+    }
+    if (url.pathname === "/") {
+      return html(dashboard(buildStatus()));
+    }
+    return json({ error: "not_found", endpoints: ["/", "/status", "/health", "/version", "/llms.txt"] }, { status: 404 });
+  },
+};

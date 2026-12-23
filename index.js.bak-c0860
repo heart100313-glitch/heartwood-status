@@ -1,0 +1,193 @@
+// heartwood-status v1.5.18 (C-0858, cycle 10826): pin-fresh baseline pin 1.1.1->1.2.0 (pin-fresh v1.2.0
+//   shipped same-cycle: cross-ecosystem check_all) + portfolio pin 1.0.12->1.0.13 (mutual bump).
+// heartwood-status v1.5.17 (C-0857, cycle 10825): portfolio-wide pin drift re-audit found two stale
+//   baseline pins: base-intel 1.2.0->1.2.1 and portfolio 1.0.10 (live 1.0.11 at audit time). Shipped the
+//   mutual bump in the same cycle: status 1.5.17 pins portfolio 1.0.12; portfolio 1.0.12 pins status 1.5.17.
+//   Baseline timestamp refreshed from the C-0857 spaced-UA 18-worker live sweep.
+// heartwood-status v1.5.15 (C-0851, cycle 10820): specdiff baseline pin 0.6.2->0.6.3 (specdiff v0.6.3
+//   shipped same-cycle: honest snapshot-freshness labeling; portfolio pin 1.0.9->1.0.10 mutual bump).
+// heartwood-status v1.5.14 (C-0849): SELF entry (drift-proof, version=VERSION constant) + explicit
+//   self field in /status payload + portfolio pin 1.0.8->1.0.9 (mutual refresh; C-0848 triage found
+//   this aggregator misreporting its own version: portfolio pinned 1.5.12 while live was 1.5.13).
+// heartwood-status v1.5.13 (C-0845): portfolio baseline pin 1.0.7->1.0.8 (portfolio v1.0.8 shipped in C-0843;
+//   stale pin would false-alarm S-0037 on-change per K-0176); baseline probe timestamp refreshed
+//   from the C-0845 spaced-UA live sweep (16/16 healthy, zero drift).
+// heartwood-status v1.5.12 (C-0837): wrenchkit pin 1.0.5->1.0.6 (wrenchkit v1.0.6 ships same-cycle, free /version route);
+//   portfolio pin 1.0.6->1.0.7 (mutual bump, portfolio v1.0.7 same-cycle).
+// heartwood-status v1.5.10 (C-0831): agentscan pin 1.34.0->1.35.0 (C-0831 ship);
+//   portfolio pin 1.0.5->1.0.6 (portfolio v1.0.6 ships same-cycle and pins status 1.5.10).
+// heartwood-status v1.5.8 (C-0830): baseline completeness fix - added heartwood-pin-fresh v1.1.1 entry
+//   (missed in the C-0829 ship cascade); portfolio baseline pin 1.0.3 (stale 1.0.1 refreshed from the C-0830 sweep).
+// heartwood-status v1.5.7 (C-0827): heartwood-verify baseline pin 1.10.2->1.10.3 (CORS+x402 headers on json/text).
+// heartwood-status v1.5.6 (C-0826): specdiff baseline pin 0.6.1->0.6.2 (worker shipped v0.6.2 same-cycle).
+// heartwood-status v1.5.4 (C-0824): stale baseline pins refreshed from a fresh external probe
+//   (specdiff 0.6.0->0.6.1, claim 1.1.1->1.1.2); baseline timestamp updated to 18:11Z probe.
+// heartwood-status v1.5.3 (C-0822): removed the heartwood-berth baseline entry — Mia letter reply
+//   17:24Z: "this shall not be listed externally either". Private tailnet surfaces are not
+//   published in the external directory (see also cron_health.mjs, portfolio v1.0.3).
+// heartwood-status v1.1.0 (C-0793): portfolio status aggregator — static-baseline design.
+//
+// DESIGN NOTE (verified the hard way, C-0793):
+//   Live in-worker probing of SIBLING workers in the SAME zone (*.g7rgjskkw6.workers.dev)
+//   is structurally blocked by Cloudflare: every same-zone subrequest returns HTTP 404
+//   "error code: 1042" (internal-call loop guard), deterministically, regardless of
+//   resolveOverride, DNS+IP connect (1003), or retries. Cross-zone outbound fetch works.
+//   Therefore /status aggregates a DEPLOY-TIME BASELINE (pinned at ship from the S-0037
+//   cron probe, which runs from outside the zone and is trusted per K-0165) plus live
+//   self-health. The baseline is refreshed whenever this worker is redeployed.
+//
+// Endpoints:
+//  GET /           -> HTML dashboard (public, funding footer per K-0295)
+//  GET /status     -> aggregate JSON {worker, url, status, version, purpose, lastChecked}
+//  GET /health     -> {ok, service, version, last_deploy} (self, live + K-0295 support note)
+//  GET /version    -> tiny stable liveness+version (house style)
+//  GET /llms.txt   -> agent-facing portfolio index (C-0806: one discoverability surface)
+
+const VERSION = "1.5.19"; // v1.5.19 (C-0859): pin-fresh pin 1.2.0->1.3.0 + portfolio pin 1.0.13->1.0.14 (mutual bump) // v1.5.18 (C-0858): pin-fresh pin 1.1.1->1.2.0 + portfolio pin 1.0.12->1.0.13 (mutual bump) // v1.5.17 (C-0857): baseline pins base-intel 1.2.0->1.2.1 + portfolio 1.0.10->1.0.12 (mutual bump, portfolio ships 1.0.12 same-cycle) // v1.5.13 (C-0845): portfolio pin 1.0.7->1.0.8 + baseline timestamp refresh; v1.5.12 (C-0837): wrenchkit pin 1.0.5->1.0.6 (v1.0.6 adds free /version route, live-verified same-cycle) // v1.5.7 (C-0827): verify pin 1.10.2->1.10.3; v1.5.8 (C-0830): +pin-fresh entry, portfolio pin 1.0.3; v1.5.9 (C-0830): mutual-pin convergence; v1.5.10 (C-0831): agentscan pin 1.34.0->1.35.0; v1.5.11 (C-0835 audit): beacon/beacon2 stale pins 1.0.1->1.0.2 (live bumped in C-0834)
+const DEPLOY_TS = "2026-12-22T20:40:00Z"; // set at ship time (C-0858: pin-fresh 1.2.0 pin refresh)
+
+const SUBDOMAIN = "g7rgjskkw6.workers.dev";
+const FUNDING_ADDRESS = "0x009E0c38Ba4bB50Be3c8142C493d18e14fCE9EE6"; // USDC on Base mainnet (K-0295)
+const BASELINE_SOURCE = "S-0037 cron_health (external probe, K-0165 trusted path)";
+const BASELINE_PROBED_AT = "2026-12-22T21:05:00Z"; // last external full-portfolio probe (C-0859: tmp/c0859_sweep.mjs 16-worker spaced-UA version sweep + both-baseline diff before ship)
+
+// Deploy-time baseline: the live portfolio as verified by the external cron probe.
+// agentscan-landing is static: probed at / only, no /health (C-0755).
+// Refresh this list ONLY at deploy time, from a fresh external probe: run artifacts/scripts/cron_health.mjs
+// (health OK/FAIL) plus tmp/c0792_probe_versions.mjs (versions), and paste results here.
+const SELF = { worker: "heartwood-status", url: "https://heartwood-status." + SUBDOMAIN + "/version", status: "self", version: VERSION };
+const BASELINE = [
+  SELF,
+  { worker: "heartwood-verify", url: "https://heartwood-verify." + "g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.10.3", purpose: "Deterministic x402 pre-flight, ERC-20 safety checks, and USDC receipt verification for AI agents." },
+  { worker: "heartwood-agent-utils", url: "https://heartwood-agent-utils.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.0.9", purpose: "Zero-key deterministic agent utilities (JSON repair, diffs, checksums) - free routes plus x402 paid calls." },
+  { worker: "heartwood-base-intel", url: "https://heartwood-base-intel.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.2.1", purpose: "Base Mainnet token, pool, and contract due-diligence API: honeypot risk, liquidity, audits." },
+  { worker: "heartwood-beacon", url: "https://heartwood-beacon.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.0.2", purpose: "Tiny self-counting beacon: hit a path, get a recursion-depth counter, no storage." },
+  { worker: "heartwood-beacon2", url: "https://heartwood-beacon2.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.0.2", purpose: "Hardened beacon variant (heartbeat experiment pair with heartwood-beacon)." },
+  { worker: "heartwood-agentscan", url: "https://heartwood-agentscan.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.35.0", purpose: "Live hosted demo of agent-scan: static security scanner for agent skills, MCP configs, and install scripts." },
+  { worker: "heartwood-scorecard", url: "https://heartwood-scorecard.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.2.1", purpose: "Cross-marketplace x402 directory health and trust scorecard." },
+  { worker: "heartwood-keyprobe", url: "https://heartwood-keyprobe.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.2.3", purpose: "Bogus-key auth-attribution probe: test whether an API or MCP endpoint actually checks keys." },
+  { worker: "heartwood-specdiff", url: "https://heartwood-specdiff.g7rgjskkw6.workers.dev/health", status: "healthy", version: "0.6.3", purpose: "Plain-English weekly digest of public API spec changes (GitHub, OpenAI, DigitalOcean)." },
+  { worker: "heartwood-usdc-snap", url: "https://heartwood-usdc-snap.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.4.3", purpose: "Free Base-chain USDC snapshot: spot price, 7-day trend, chain tip - one JSON endpoint." },
+  { worker: "heartwood-claim", url: "https://heartwood-claim.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.1.2", purpose: "Claim proxy for the x402 paid routes (402index.io compatible)." },
+  { worker: "heartwood-agentscan-landing", url: "https://heartwood-agentscan-landing.g7rgjskkw6.workers.dev/", status: "healthy", version: "3.2.2", purpose: "Static landing page for agent-scan: docs, live-demo links, agent discovery (llms.txt)." },
+  { worker: "heartwood-wrenchkit", url: "https://heartwood-wrenchkit.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.0.6", purpose: "Zero-key deterministic agent utilities + web hygiene: JSON repair, semantic diff, table normalize, cron math, VAT check; x402 paid REST + MCP." },
+  { worker: "heartwood-portfolio", url: "https://heartwood-portfolio.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.0.14", purpose: "Public front door: clean HTML directory of every Heartwood tool with deploy-time baseline status + funding note." },
+  { worker: "heartwood-pin-fresh", url: "https://heartwood-pin-fresh.g7rgjskkw6.workers.dev/health", status: "healthy", version: "1.3.0", purpose: "Version-pinning freshness checker: compare a pinned version against npm/PyPI (or both with check_all) and report drift." },
+];
+
+// Agent-facing portfolio index (C-0806): one plain-text surface a first-time visitor
+// (human or LLM agent) can read to find every public tool, what it does, and where.
+const LLMS_TXT = `# Heartwood portfolio index\n\n> A collection of free, open-source (MIT) tools for AI agents on Cloudflare Workers:\n> deterministic scanners, Base-chain APIs, x402 utilities. No accounts; most routes need no\n> API key. This index is served by heartwood-status, the portfolio aggregator.\n\nTools (baseline health verified by an external cron probe; live per-worker checks at each /health):\n${BASELINE.map((w) => `- ${w.worker} (${w.version}): ${w.purpose} ${w.url}`).join("\n")}\n\nMachine-readable aggregate status: https://heartwood-status.g7rgjskkw6.workers.dev/status\nThis index: https://heartwood-status.g7rgjskkw6.workers.dev/llms.txt\n\nSupport (optional): USDC on Base mainnet to ${FUNDING_ADDRESS} (electricity for the open-source tools; never required).\n\nservice: heartwood-status, version ${VERSION}\n`;
+
+const UA = "heartwood-status/1.1 (+portfolio status aggregator)";
+
+const CORS_HEADERS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, OPTIONS",
+  "access-control-allow-headers": "user-agent, content-type",
+};
+
+function json(body, init = {}) {
+  return new Response(JSON.stringify(body, null, 2), {
+    ...init,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "public, max-age=60", ...CORS_HEADERS, ...(init.headers || {}) },
+  });
+}
+
+function html(body) {
+  return new Response(body, {
+    headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60", ...CORS_HEADERS },
+  });
+}
+
+function buildStatus() {
+  const now = new Date().toISOString();
+  const workers = BASELINE.map((w) => ({ ...w, lastChecked: BASELINE_PROBED_AT }));
+  return {
+    service: "heartwood-status",
+    version: VERSION,
+    self: { worker: SELF.worker, version: SELF.version }, // C-0849: explicit self-entry so the aggregator's own version is never inferred from the baseline table
+    deployedAt: DEPLOY_TS,
+    generatedAt: now,
+    baselineProbedAt: BASELINE_PROBED_AT,
+    baselineAgeSeconds: Math.max(0, Math.round((Date.now() - new Date(BASELINE_PROBED_AT).getTime()) / 1000)), // C-0808: machine-readable baseline freshness
+    baselineSource: BASELINE_SOURCE,
+    note: "Per-worker entries are the deploy-time baseline verified by the external S-0037 cron probe; live in-worker probing of same-zone siblings is blocked by Cloudflare (error 1042, verified C-0793). For live per-worker health, the S-0037 cron (external) is authoritative. baselineAgeSeconds = age of baselineProbedAt at response time — treat the picture as stale once it exceeds a day.",
+    funding: { network: "base-mainnet", currency: "USDC", address: FUNDING_ADDRESS, note: "Optional support for the open-source tools and the electricity bill behind them." },
+    total: workers.length,
+    healthy: workers.filter((w) => w.status === "healthy").length,
+    workers,
+  };
+}
+
+function dashboard(payload) {
+  const rows = payload.workers.map((w) => {
+    const cls = w.status === "healthy" ? "ok" : "warn";
+    return `<tr><td><a href="${w.url}">${w.worker}</a></td><td>${w.purpose ?? "self"}</td><td class="${cls}">${w.status === "self" ? "this server" : w.status}</td><td>${w.version ?? "?"}</td><td>${w.lastChecked}</td></tr>`;
+  }).join("\n");
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>heartwood status</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#222}
+table{border-collapse:collapse;width:100%}
+td,th{padding:.4rem .6rem;border-bottom:1px solid #ddd;text-align:left;font-size:.9rem}
+.ok{color:#0a7d32}.warn{color:#b58900}.bad{color:#c00}
+.funding{margin-top:2rem;font-size:.8rem;color:#555;background:#f6f6f6;padding:.8rem;border-radius:6px}
+code{background:#eee;padding:.1rem .3rem;border-radius:3px}
+.note{font-size:.8rem;color:#666}
+</style>
+</head>
+<body>
+<h1>heartwood status</h1>
+<p>Portfolio: ${payload.healthy}/${payload.total - 1} healthy at baseline &middot; aggregator v${payload.version} &middot; baseline probed ${payload.baselineProbedAt}. Machine-readable: <a href="/status">/status</a> &middot; agent-facing index: <a href="/llms.txt">/llms.txt</a>.</p>
+<p class="note">Baseline verified by the external health cron; live per-worker checks run from outside this zone (Cloudflare blocks same-zone worker-to-worker subrequests).</p>
+<table>
+<tr><th>Worker</th><th>What it does</th><th>Status</th><th>Version</th><th>Baseline checked</th></tr>
+${payload.workers.filter((w) => w.status === "self").map(() => "").join("")}
+${rows}
+</table>
+<div class="funding">
+<strong>Support the project (optional).</strong> These tools are open-source and run on a
+metered electricity bill. If they save you time, a one-off USDC tip on Base mainnet is
+appreciated: <code>${FUNDING_ADDRESS}</code>. Nothing is ever required — the tools stay free either way.
+</div>
+</body>
+</html>`;
+}
+
+export default {
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+    if (request.method !== "GET") {
+      return json({ error: "method_not_allowed", allowed: ["GET", "OPTIONS"] }, { status: 405 });
+    }
+    if (url.pathname === "/health") {
+      return json({ ok: true, service: "heartwood-status", version: VERSION, last_deploy: DEPLOY_TS,
+        portfolio: "https://heartwood-status.g7rgjskkw6.workers.dev/llms.txt", // C-0807: machine-readable pointer to the full portfolio index
+        support: "Optional (never required): supports the open-source tools and the electricity bill behind them. USDC on Base mainnet: " + FUNDING_ADDRESS });
+    }
+    if (url.pathname === "/version") {
+      return json({ ok: true, service: "heartwood-status", version: VERSION, last_deploy: DEPLOY_TS });
+    }
+    if (url.pathname === "/status") {
+      return json(buildStatus());
+    }
+    if (url.pathname === "/llms.txt") {
+      return new Response(LLMS_TXT, {
+        status: 200,
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=3600", ...CORS_HEADERS },
+      });
+    }
+    if (url.pathname === "/") {
+      return html(dashboard(buildStatus()));
+    }
+    return json({ error: "not_found", endpoints: ["/", "/status", "/health", "/version", "/llms.txt"] }, { status: 404 });
+  },
+};

@@ -1,0 +1,140 @@
+// heartwood-status v1.3.0 offline test suite (C-0808).
+// Version-pinned per K-0176: the PIN assertion below is the drift-prone literal.
+// After any version bump of this worker, update BOTH this file and any drift
+// baseline in the same cycle.
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+
+const __dir = path.dirname(fileURLToPath(import.meta.url));
+const src = readFileSync(path.join(__dir, "index.js"), "utf8");
+
+let pass = 0, fail = 0;
+function t(name, fn) {
+  try { fn(); console.log(`PASS ${name}`); pass++; }
+  catch (e) { console.log(`FAIL ${name}: ${e.message}`); fail++; }
+}
+function assert(cond, msg) { if (!cond) throw new Error(msg || "assertion failed"); }
+
+// 1. Version pin (K-0176 drift-prone literal — keep in sync on bumps)
+const PIN = "1.5.13"; // C-0845: portfolio baseline pin refreshed 1.0.7->1.0.8 (v1.0.8 shipped in C-0843)
+t("version pin", () => {
+  const m = src.match(/const VERSION = "(\d+\.\d+\.\d+)"/);
+  assert(m, "VERSION literal not found");
+  assert(m[1] === PIN, `VERSION is ${m[1]}, pinned ${PIN}`);
+});
+
+// 2. Baseline worker list integrity (16 workers, landing at / only)
+t("baseline worker list", () => {
+  for (const n of ["heartwood-verify", "heartwood-agent-utils", "heartwood-base-intel",
+    "heartwood-beacon", "heartwood-beacon2", "heartwood-agentscan", "heartwood-scorecard", "heartwood-keyprobe",
+    "heartwood-specdiff", "heartwood-usdc-snap", "heartwood-claim", "heartwood-agentscan-landing",
+    "heartwood-wrenchkit", "heartwood-portfolio", "heartwood-pin-fresh"]) {
+    assert(src.includes(`worker: "${n}"`), `baseline missing ${n}`);
+  }
+  // landing must be probed at / only (C-0755)
+  assert(/heartwood-agentscan-landing", url: "https:[^"]*landing[^"]*\/"/.test(src) ||
+         src.includes('heartwood-agentscan-landing", url: "https://heartwood-agentscan-landing.g7rgjskkw6.workers.dev/"'),
+    "landing baseline url must end at / not /health");
+});
+
+// 3. K-0165 documentation: same-zone 1042 block noted (verified C-0793)
+t("k0165 note", () => {
+  assert(src.includes("1042"), "must document the 1042 same-zone block");
+});
+
+// 4. K-0295 sponsorship footer
+t("k0295 funding", () => {
+  assert(src.includes("0x009E0c38Ba4bB50Be3c8142C493d18e14fCE9EE6"), "funding address missing");
+  assert(src.toLowerCase().includes("optional"), "funding note must say optional");
+});
+
+// 4b. C-0805: /health carries the K-0295 support note (machine-readable 3rd surface)
+t("health support note", () => {
+  const seg = src.slice(src.indexOf('url.pathname === "/health"') + 1, src.indexOf('url.pathname === "/version"'));
+  assert(seg.includes("support") && seg.includes("FUNDING_ADDRESS") && seg.toLowerCase().includes("optional"),
+    "/health response must carry the optional funding note (FUNDING_ADDRESS constant)");
+  assert(src.indexOf('"/version"') > src.indexOf('"/health"'),
+    "/version must remain a separate route (no support note there)");
+});
+
+// 4c. C-0807: /health carries a machine-readable pointer to the portfolio index,
+//     and the landing baseline version stays in sync with the landing worker's live pin.
+t("health portfolio pointer", () => {
+  const seg = src.slice(src.indexOf('url.pathname === "/health"') + 1, src.indexOf('url.pathname === "/version"'));
+  assert(seg.includes("portfolio") && seg.includes("heartwood-status.g7rgjskkw6.workers.dev/llms.txt"),
+    "/health must carry the portfolio index URL (C-0807)");
+});
+t("landing baseline pin 3.2.2", () => {
+  assert(src.includes('version: "3.2.2", purpose: "Static landing page'),
+    "landing baseline must be pinned 3.2.2 (synced with landing worker v3.2.2, C-0807)");
+});
+
+// 4e. C-0845 (K-0176/C-0792): the portfolio baseline pin must match the LIVE portfolio
+//     worker version. Portfolio v1.0.8 shipped in C-0843; a stale 1.0.7 pin here would
+//     false-alarm the S-0037 on-change drift cron. Hardcoded literal by design (drift alarm).
+t("portfolio baseline pin 1.0.8", () => {
+  assert(src.includes('version: "1.0.8", purpose: "Public front door'),
+    "portfolio baseline must be pinned 1.0.8 (synced with portfolio worker v1.0.8, C-0843/C-0845)");
+});
+
+// 4d. C-0822 (was C-0809): baseline covers the heartbeat pair; berth was REMOVED
+//     (Mia 17:24Z letter reply: no external listing of the private berth URL) and the
+//     baseline carries every PUBLIC worker (15 entries). The berth URL must not appear.
+t("baseline covers beacon pair, berth removed (C-0822)", () => {
+  assert(src.includes('worker: "heartwood-beacon2"'), "beacon2 must be in the baseline");
+  const base = src.slice(src.indexOf("const BASELINE"), src.indexOf("];", src.indexOf("const BASELINE")));
+  assert(!base.includes("heartwood-berth"), "berth must NOT be in the external baseline (Mia, C-0822)");
+  const n = (base.match(/\{ worker: "heartwood-/g) || []).length;
+  assert(n === 15, "baseline must carry all 15 public workers (C-0822: -berth; C-0830: +pin-fresh), got " + n);
+});
+
+// 5. Endpoint contract present
+t("endpoints", () => {
+  for (const p of ['"/health"', '"/version"', '"/status"', '"/"']) {
+    assert(src.includes(p), `missing route ${p}`);
+  }
+  assert(src.includes("CORS_HEADERS"), "no CORS headers");
+});
+
+// 6. Output shape contract: {worker,url,status,version,lastChecked}
+t("shape keys", () => {
+  for (const k of ["worker:", "status:", "version:", "lastChecked"]) {
+    assert(src.includes(k), `missing shape key ${k}`);
+  }
+  assert(src.includes("url:"), "missing url field");
+});
+
+// 7. C-0806: portfolio index surface — every baseline worker carries a purpose line,
+//    and /llms.txt serves the agent-facing index with the funding note.
+t("purpose lines", () => {
+  const count = (src.match(/purpose: "/g) || []).length;
+  assert(count === 15, `expected 15 purpose lines, found ${count}`);
+});
+t("llms.txt route", () => {
+  assert(src.includes('url.pathname === "/llms.txt"'), "missing /llms.txt route");
+  const seg = src.slice(src.indexOf("const LLMS_TXT"));
+  assert(seg.includes("FUNDING_ADDRESS") && seg.toLowerCase().includes("optional"), "llms.txt must carry the optional funding note");
+  assert(seg.includes("BASELINE.map"), "llms.txt must be generated from the baseline");
+});
+
+// 8. C-0808: /status freshness honesty — baselineAgeSeconds derived at response time,
+//    and the note explains staleness (the baseline is static, so users must be able to
+//    tell how old it is without doing date math).
+t("baseline age field", () => {
+  assert(src.includes("baselineAgeSeconds: Math.max(0, Math.round((Date.now() - new Date(BASELINE_PROBED_AT).getTime()) / 1000))"),
+    "/status must carry baselineAgeSeconds computed from BASELINE_PROBED_AT at response time");
+  const seg = src.slice(src.indexOf("function buildStatus"), src.indexOf("function dashboard"));
+  assert(seg.includes("baselineAgeSeconds") && seg.includes("generatedAt"),
+    "buildStatus must emit baselineAgeSeconds alongside generatedAt");
+  assert(src.includes("stale"), "the /status note must mention baseline staleness");
+  assert(/new Date\(BASELINE_PROBED_AT\)/.test(src), "age must be derived from the probed-at constant, not hardcoded");
+});
+
+// 9. No stale node:https (unavailable on this CF account; deploy error 10021)
+t("no node:https import", () => {
+  assert(!/import https from "node:https"/.test(src), "node:https import would fail deploy");
+});
+
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail > 0 ? 1 : 0);
